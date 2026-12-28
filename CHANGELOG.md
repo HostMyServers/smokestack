@@ -2,6 +2,18 @@
 
 Versions are published as signed releases; servers with automatic updates install the newest one directly, whatever versions came in between. The release workflow reads a section straight out of this file and publishes it as the release notes, so how an entry is written matters — see [DEPLOY.md § 6](DEPLOY.md#6-publishing-your-own-releases).
 
+## Unreleased
+
+- **Pages no longer stall while the overview is being computed, and the service does far less work in the background.**
+
+  About every 30 seconds, whoever asked for the home page or a target page waited for a full computation of the overview, 1.6 s on a production instance, although one was already in memory. They now use that one. The view a signed-in operator loads is still computed for each request, and is about nine times faster.
+
+  Two reads were slow for the same reason: they followed the index on time, whose rows are scattered over the whole table. They now read target by target, in the order the rows are stored.
+
+- **The aggregation writes only the rows that changed.**
+
+  Every 30 seconds it deleted and rewrote hours of buckets to absorb a late probe. It still recomputes them, so late measurements are picked up as before, but unchanged rows are left alone. An instance of 39 targets was writing about 25 GB a day to its disk.
+
 ## 0.6.18
 
 **A security release, which also measures HTTP, SSH and NTP targets.** It fixes full IP addresses published by the public tree while masking was on, and is built with a Go version that fixes five advisories. It brings in what [nkglfr/smokestack](https://github.com/nkglfr/smokestack) published as 0.8.5 to 0.8.8.

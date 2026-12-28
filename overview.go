@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -249,27 +250,51 @@ type ovRow struct {
 	sk            *Sketch
 }
 
-// scanRows lit une table d'agregats pour toutes les cibles en une seule
-// requete, sur la connexion de lecture.
+// scanRows lit une table d'agregats pour toutes les cibles, cible par
+// cible (voir seriesIn), sur la connexion de lecture.
 func (s *Store) scanRows(table string, probeID, from int64) (map[int64][]ovRow, error) {
-	rows, err := s.mx.Query(`SELECT target_id,bucket,sent,lost,sketch FROM `+table+
-		` WHERE probe_id=? AND bucket>=? ORDER BY target_id,bucket`, probeID, from)
+	series, err := s.seriesIn(table)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := map[int64][]ovRow{}
-	for rows.Next() {
-		var id int64
-		var r ovRow
-		var blob []byte
-		if err := rows.Scan(&id, &r.b, &r.sent, &r.lost, &blob); err != nil {
+	stmt, err := s.mx.Prepare(`SELECT bucket,sent,lost,sketch FROM ` + table +
+		` WHERE target_id=? AND probe_id=? AND bucket>=? ORDER BY bucket`)
+	if err != nil {
+		return nil, err
+	}
+	defer stmt.Close()
+	read := func(id int64) ([]ovRow, error) {
+		rows, err := stmt.Query(id, probeID, from)
+		if err != nil {
 			return nil, err
 		}
-		r.sk = UnmarshalSketch(blob)
-		out[id] = append(out[id], r)
+		defer rows.Close()
+		var out []ovRow
+		for rows.Next() {
+			var r ovRow
+			var blob sql.RawBytes
+			if err := rows.Scan(&r.b, &r.sent, &r.lost, &blob); err != nil {
+				return nil, err
+			}
+			r.sk = UnmarshalSketch(blob)
+			out = append(out, r)
+		}
+		return out, rows.Err()
 	}
-	return out, rows.Err()
+	out := map[int64][]ovRow{}
+	for _, k := range series {
+		if k.probe != probeID {
+			continue
+		}
+		list, err := read(k.target)
+		if err != nil {
+			return nil, err
+		}
+		if len(list) > 0 {
+			out[k.target] = list
+		}
+	}
+	return out, nil
 }
 
 func rowMed(r ovRow) float64 {
@@ -279,7 +304,7 @@ func rowMed(r ovRow) float64 {
 	return r.sk.Quantile(0.5) / 1000
 }
 
-// Overview calcule l'etat de toutes les cibles publiques. Trois requetes
+// Overview calcule l'etat de toutes les cibles publiques. Trois lectures
 // en tout : reference 7 jours (roll_1h), 24 h par tranches de 5 min
 // (roll_5m) et 2 h a la minute (roll_1m) pour l'etat courant et le
 // debut du defaut.

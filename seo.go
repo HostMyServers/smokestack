@@ -17,8 +17,8 @@ import (
 // page and target.
 
 // publicOverview returns the public overview for the pages a crawler reads.
-// The main cache only keeps the compressed JSON, so this one keeps the
-// values themselves, rebuilt at most every 30 seconds.
+// The background loop builds it; the copy kept here only answers until its
+// first build, so that no visitor waits for one.
 var seoOverview struct {
 	sync.Mutex
 	ov   *Overview
@@ -26,6 +26,11 @@ var seoOverview struct {
 }
 
 func (a *API) publicOverview() *Overview {
+	if ovCache.store == a.store {
+		if ov := ovCache.ov.Load(); ov != nil {
+			return ov
+		}
+	}
 	seoOverview.Lock()
 	defer seoOverview.Unlock()
 	if seoOverview.ov != nil && time.Since(seoOverview.when) < 30*time.Second {

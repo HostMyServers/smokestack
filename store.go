@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -1773,6 +1774,100 @@ type aggKey struct {
 	target, probe, bucket int64
 }
 
+// aggRow is one row of a measurement table, apart from its key.
+type aggRow struct {
+	sent, lost, cnt      int64
+	min, max, sum, sumsq float64
+	sketch               []byte
+	passes, down         int64
+}
+
+func (r aggRow) equal(o aggRow) bool {
+	return r.sent == o.sent && r.lost == o.lost && r.cnt == o.cnt &&
+		r.min == o.min && r.max == o.max && r.sum == o.sum && r.sumsq == o.sumsq &&
+		r.passes == o.passes && r.down == o.down && bytes.Equal(r.sketch, o.sketch)
+}
+
+type pairKey struct{ target, probe int64 }
+
+// seriesIn lists the (target, probe) pairs a table holds, jumping from one to
+// the next along the primary key.
+//
+// Reading a time range pair by pair follows the order the rows are stored in.
+// The index on bucket finds the same rows, but they are scattered across the
+// whole table, one page read or more for each.
+func (s *Store) seriesIn(table string) ([]pairKey, error) {
+	// Two statements rather than (target_id,probe_id)>(?,?), which SQLite
+	// answers by walking every row of the current target.
+	probe, err := s.mx.Prepare(`SELECT target_id,probe_id FROM ` + table +
+		` WHERE target_id=? AND probe_id>? ORDER BY probe_id LIMIT 1`)
+	if err != nil {
+		return nil, err
+	}
+	defer probe.Close()
+	target, err := s.mx.Prepare(`SELECT target_id,probe_id FROM ` + table +
+		` WHERE target_id>? ORDER BY target_id,probe_id LIMIT 1`)
+	if err != nil {
+		return nil, err
+	}
+	defer target.Close()
+	var out []pairKey
+	k := pairKey{target: math.MinInt64}
+	for {
+		err := probe.QueryRow(k.target, k.probe).Scan(&k.target, &k.probe)
+		if errors.Is(err, sql.ErrNoRows) {
+			err = target.QueryRow(k.target).Scan(&k.target, &k.probe)
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			return out, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, k)
+	}
+}
+
+// eachRow calls fn for every row of a table in [from, to), in key order. The
+// sketch is only valid during the call.
+func (s *Store) eachRow(table string, from, to int64, fn func(aggKey, aggRow)) error {
+	series, err := s.seriesIn(table)
+	if err != nil {
+		return err
+	}
+	stmt, err := s.mx.Prepare(`SELECT bucket,sent,lost,cnt,min_us,max_us,sum_us,sumsq_us,sketch,passes,down
+		   FROM ` + table + ` WHERE target_id=? AND probe_id=? AND bucket>=? AND bucket<? ORDER BY bucket`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	read := func(sk pairKey) error {
+		rows, err := stmt.Query(sk.target, sk.probe, from, to)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		k := aggKey{target: sk.target, probe: sk.probe}
+		for rows.Next() {
+			var r aggRow
+			var blob sql.RawBytes
+			if err := rows.Scan(&k.bucket, &r.sent, &r.lost, &r.cnt, &r.min, &r.max,
+				&r.sum, &r.sumsq, &blob, &r.passes, &r.down); err != nil {
+				return err
+			}
+			r.sketch = blob
+			fn(k, r)
+		}
+		return rows.Err()
+	}
+	for _, sk := range series {
+		if err := read(sk); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 type agg struct {
 	sent, lost, cnt      int64
 	passes, down         int64
@@ -1782,8 +1877,8 @@ type agg struct {
 
 // RollupRange recalcule les buckets de dst a partir de src sur la
 // plage [from, to]. Le recalcul integral est volontaire : il est
-// idempotent, il rattrape une sonde en retard qui envoie des donnees
-// anciennes, et il coute quelques millisecondes.
+// idempotent et il rattrape une sonde en retard qui envoie des donnees
+// anciennes. Seules les lignes qui changent sont ecrites.
 func (s *Store) RollupRange(src, dst string, secs, from, to int64) error {
 	// Read from the start of the destination bucket that contains `from`,
 	// not from `from` itself. The delete below clears whole buckets, so a
@@ -1794,51 +1889,55 @@ func (s *Store) RollupRange(src, dst string, secs, from, to int64) error {
 	// what erased the trailing bucket just before the window left it, and
 	// why a tier never held more than its own rebuild window (#68).
 	from -= mod(from, secs)
-	rows, err := s.mx.Query(fmt.Sprintf(
-		`SELECT target_id,probe_id,bucket,sent,lost,cnt,min_us,max_us,
-		        sum_us,sumsq_us,sketch,passes,down
-		   FROM %s WHERE bucket>=? AND bucket<?`, src), from, to)
-	if err != nil {
-		return err
-	}
-
 	acc := map[aggKey]*agg{}
-	for rows.Next() {
-		var k aggKey
-		var sent, lost, cnt, passes, down int64
-		var mn, mx, sum, sumsq float64
-		var blob []byte
-		if err := rows.Scan(&k.target, &k.probe, &k.bucket, &sent, &lost, &cnt,
-			&mn, &mx, &sum, &sumsq, &blob, &passes, &down); err != nil {
-			rows.Close()
-			return err
-		}
-		k.bucket = k.bucket - mod(k.bucket, secs)
+	err := s.eachRow(src, from, to, func(k aggKey, r aggRow) {
+		k.bucket -= mod(k.bucket, secs)
 		a := acc[k]
 		if a == nil {
 			a = &agg{min: math.Inf(1), sk: NewSketch()}
 			acc[k] = a
 		}
-		a.sent += sent
-		a.lost += lost
-		a.cnt += cnt
-		a.passes += passes
-		a.down += down
-		a.sum += sum
-		a.sumsq += sumsq
-		if cnt > 0 {
-			if mn < a.min {
-				a.min = mn
-			}
-			if mx > a.max {
-				a.max = mx
-			}
+		a.sent += r.sent
+		a.lost += r.lost
+		a.cnt += r.cnt
+		a.passes += r.passes
+		a.down += r.down
+		a.sum += r.sum
+		a.sumsq += r.sumsq
+		if r.cnt > 0 {
+			a.min = min(a.min, r.min)
+			a.max = max(a.max, r.max)
 		}
-		a.sk.Merge(UnmarshalSketch(blob))
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
+		a.sk.Merge(UnmarshalSketch(r.sketch))
+	})
+	if err != nil {
 		return err
+	}
+
+	// The window reaches back hours or days so that a late probe is absorbed,
+	// but a tick rarely changes more than its last buckets. Only those are
+	// written.
+	fresh := make(map[aggKey]aggRow, len(acc))
+	for k, a := range acc {
+		if math.IsInf(a.min, 1) {
+			a.min = 0
+		}
+		fresh[k] = aggRow{sent: a.sent, lost: a.lost, cnt: a.cnt, min: a.min, max: a.max,
+			sum: a.sum, sumsq: a.sumsq, sketch: a.sk.MarshalBinary(), passes: a.passes, down: a.down}
+	}
+	var stale []aggKey
+	err = s.eachRow(dst, from, to, func(k aggKey, r aggRow) {
+		if f, ok := fresh[k]; !ok {
+			stale = append(stale, k)
+		} else if f.equal(r) {
+			delete(fresh, k)
+		}
+	})
+	if err != nil {
+		return err
+	}
+	if len(stale) == 0 && len(fresh) == 0 {
+		return nil
 	}
 
 	tx, err := s.mxw.Begin()
@@ -1846,28 +1945,23 @@ func (s *Store) RollupRange(src, dst string, secs, from, to int64) error {
 		return err
 	}
 	defer tx.Rollback()
-
-	if _, err := tx.Exec(fmt.Sprintf(
-		`DELETE FROM %s WHERE bucket>=? AND bucket<?`, dst),
-		from, to); err != nil {
-		return err
+	for _, k := range stale {
+		if _, err := tx.Exec(`DELETE FROM `+dst+` WHERE target_id=? AND probe_id=? AND bucket=?`,
+			k.target, k.probe, k.bucket); err != nil {
+			return err
+		}
 	}
 	stmt, err := tx.Prepare(fmt.Sprintf(
-		`INSERT INTO %s(target_id,probe_id,bucket,sent,lost,cnt,
+		`INSERT OR REPLACE INTO %s(target_id,probe_id,bucket,sent,lost,cnt,
 		                min_us,max_us,sum_us,sumsq_us,sketch,passes,down)
 		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, dst))
 	if err != nil {
 		return err
 	}
 	defer stmt.Close()
-	for k, a := range acc {
-		mn := a.min
-		if math.IsInf(mn, 1) {
-			mn = 0
-		}
-		if _, err := stmt.Exec(k.target, k.probe, k.bucket, a.sent, a.lost,
-			a.cnt, mn, a.max, a.sum, a.sumsq, a.sk.MarshalBinary(),
-			a.passes, a.down); err != nil {
+	for k, r := range fresh {
+		if _, err := stmt.Exec(k.target, k.probe, k.bucket, r.sent, r.lost, r.cnt,
+			r.min, r.max, r.sum, r.sumsq, r.sketch, r.passes, r.down); err != nil {
 			return err
 		}
 	}
