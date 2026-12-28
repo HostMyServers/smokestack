@@ -651,8 +651,8 @@ async function viewTargets(m){
         bw.hidden=bm.value!=="uptime";
         const q=bm.value?"?metric="+bm.value+(bm.value==="uptime"?"&window="+bw.value:""):"";
         const page=base+"/t/"+encodeURIComponent(t.slug);
-        const src=base+"/badge/"+encodeURIComponent(t.slug)+".svg"+q;
-        box.querySelector("[data-bimg]").src=src;
+        const path="/badge/"+encodeURIComponent(t.slug)+".svg"+q, src=base+path;
+        box.querySelector("[data-bimg]").src=path;
         box.querySelector('[data-bs="Markdown"]').value=`[![${t.title.replace(/[[\]\\]/g,"\\$&")}](${src})](${page})`;
         box.querySelector('[data-bs="HTML"]').value=`<a href="${H.esc(page)}"><img src="${H.esc(src)}" alt="${H.esc(t.title)}"></a>`;
       };

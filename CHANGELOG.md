@@ -4,6 +4,16 @@ Versions are published as signed releases; servers with automatic updates instal
 
 ## Unreleased
 
+- **Every page is served with a content security policy, and none can be framed by another site.**
+
+  Browsers now run only the scripts this binary ships: its own files, and the inline block of each page by its hash. A script injected through a name or a message that slipped past the escaping would not run.
+
+  `/admin.html` and the other pages asked for by file name were served without the header that forbids framing, which `/admin` had. The session cookie is not sent to a page framed by another site, which limited what that allowed. The headers are now set in front of every route. A reverse proxy that adds scripts of its own to the pages will see them blocked.
+
+- **A request body is limited to 1 MiB.**
+
+  The sign-in and most other routes read a body of any size, so an instance reachable without a proxy could be made to use memory by anyone. A remote probe's measurements and an update package keep their own larger limits.
+
 - **The public tree no longer publishes full addresses while *mask addresses* is on.**
 
   `GET /api/v1/tree` answered anonymous callers with every literal IP address used as a target's host, and with the pinned address of a target whose host was shown, while the overview masked both. It now applies the same rule. No public page reads this endpoint, so nothing changes on screen. A script that reads full addresses from it needs an API key.
@@ -68,7 +78,7 @@ An instance on automatic updates installs this by itself, and nothing needs reco
 
 - **DNS targets, timed on real queries rather than pings.**
 
-  A resolver can answer ICMP from its kernel while every query waits out the client's timeout. That is what happened on a production instance: the ping graph stayed healthy for as long as the resolver failed to answer within three seconds. A target can now use the DNS protocol, and what it measures is the time to answer a query.
+  A resolver can answer ICMP from its kernel while every query waits out the client's timeout. On a production instance, a resolver that failed to answer within three seconds for over an hour showed only as unexplained loss on the targets that depended on it. A target can now use the DNS protocol, and what it measures is the time to answer a query.
 
   Each packet of the burst is one query over UDP, recursion desired, to port 53 by default. The question is `. NS` unless the target states another. That is the priming query every recursive resolver answers from its cache, so the figure is the resolver's own, and nobody else's name is looked up thousands of times a day. A name and a type among `A`, `AAAA`, `NS`, `SOA`, `MX` and `TXT` can be set instead, which is how an authoritative server is measured.
 

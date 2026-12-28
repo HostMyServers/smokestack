@@ -373,8 +373,6 @@ func main() {
 			}
 			b = versionedAssets(b)
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.Header().Set("X-Frame-Options", "DENY")
-			w.Header().Set("Referrer-Policy", "same-origin")
 			if meta != nil {
 				m, ok := meta(r)
 				if !ok {
@@ -455,7 +453,11 @@ func main() {
 	go certs.Loop(stop)
 
 	// Compression et limite de debit devant toutes les routes.
-	handler := withRateLimit(newRateLimiter(20, 80), api.frontHandler(mux))
+	policy, err := contentPolicy(sub)
+	if err != nil {
+		log.Fatalf("content policy: %v", err)
+	}
+	handler := withHardening(policy, withRateLimit(newRateLimiter(20, 80), api.frontHandler(mux)))
 
 	srv := &http.Server{
 		Addr:              cfg.Listen,

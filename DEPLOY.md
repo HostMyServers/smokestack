@@ -1692,7 +1692,7 @@ The same command as anywhere else:
 sudo smokestack update smokestack-X.Y.Z-linux-amd64.zip
 ```
 
-It restarts `smokestack-probe` itself and says so. Before 0.8.5 it looked for
+It restarts `smokestack-probe` itself and says so. Before 0.6.16 it looked for
 a `smokestack` unit, which a probe-only machine deliberately does not have,
 and printed "restart the service" without naming one — so the probe kept
 measuring with the old binary until someone worked out which service was

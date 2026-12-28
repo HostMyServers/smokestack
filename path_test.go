@@ -766,6 +766,9 @@ func TestRouteSaysWhyItIsEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Already looked up, so that no background lookup outlives the test.
+	store.SetSetting("ipasn:192.0.2.9", "-")
+	store.SetSetting("ris:192.0.2.9", fmt.Sprintf(`{"fetched_at":%d}`, time.Now().Unix()))
 	api := &API{store: store, asn: NewASNService(store, nil, "")}
 	get := func() ASRoute {
 		w := httptest.NewRecorder()
