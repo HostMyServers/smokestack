@@ -2,7 +2,13 @@
 
 Versions are published as signed releases; servers with automatic updates install the newest one directly, whatever versions came in between. The release workflow reads a section straight out of this file and publishes it as the release notes, so how an entry is written matters — see [DEPLOY.md § 6](DEPLOY.md#6-publishing-your-own-releases).
 
-## Unreleased
+## 0.6.18
+
+**A security release, which also measures HTTP, SSH and NTP targets.** It fixes full IP addresses published by the public tree while masking was on, and is built with a Go version that fixes five advisories. It brings in what [nkglfr/smokestack](https://github.com/nkglfr/smokestack) published as 0.8.5 to 0.8.8.
+
+**Three things may look different after the upgrade.** Targets with long bursts can show slightly more loss, because a late or repeated reply is no longer counted as an answer. Saving a TCP or UDP echo target whose worst case does not fit its interval is refused, while it keeps running unedited. A script that read full addresses from `/api/v1/tree` without credentials needs an API key.
+
+An instance on automatic updates installs this by itself, and nothing needs reconfiguring.
 
 - **Every page is served with a content security policy, and none can be framed by another site.**
 
