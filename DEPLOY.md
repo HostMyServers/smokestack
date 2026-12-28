@@ -1002,6 +1002,8 @@ Two things make that safe to use:
 - **each field says how far it reaches.** *Parameters* on a category shows, next to every field, how many of its targets currently take their value from it. An edit that retunes twelve targets says so before you save it, not after somebody notices the graphs changed shape;
 - **a category cannot break a target.** Values are checked against the same limits a target's own face, and against every target that inherits them: a 10-second interval lent to a target sending 30 packets is refused, naming the target, rather than quietly producing a burst that cannot fit.
 
+**Retention is the exception to the dynamic binding.** Saving *Keep (days)* on a category deletes nothing by itself. Click *Preview saved retention…*: it lists how many targets would start following the limit and, for every tier including the daily one and the traceroutes, roughly how many extra rows the next purge would remove. Confirming applies it to exactly those targets. The preview is valid for ten minutes; if the targets or the duration change in the meantime, you are asked to preview again. A target that joins the category later, by creation, move, restore or *Make its targets inherit…*, waits for its own approval, so moving a target cannot silently discard its history. Changing the duration suspends the category limit until you apply it again, and setting it to zero stops it. Every apply is written to the audit log. The API equivalent is `POST /api/v1/admin/categories/{id}/retention/preview`, then `PUT /api/v1/admin/categories/{id}/retention` with `{"token": "..."}`, admin only.
+
 **Existing targets all carry explicit values**, so a category parameter changes nothing for them until you say so. *Make its targets inherit…* clears the fields you have set on the category, on every target of that category, in one action — with the list spelled out in the confirmation. Measurements are untouched: only what the next one does changes.
 
 A target's own form shows the difference plainly. An empty field means inherit, and a line under the fields says what the target will actually measure if they stay empty, and from where. A field that holds a number states it, and no category change will move it.
@@ -1024,10 +1026,19 @@ Thresholds change the **state shown**, not the measurements: history is untouche
 ### Interval and retention, per target
 
 The **interval** is free: anything from 10 seconds to a day. The only rule is
-the one that already existed — the burst must fit, so
-`packets × spacing + timeout` stays under 75 % of the interval. A target
-measured every 30 minutes is handled correctly: the "current" window used for
-its status follows its interval instead of being stuck at 15 minutes.
+the one that already existed — the burst must fit in 75 % of the interval —
+and what a burst costs depends on the protocol. ICMP and DNS send while
+earlier packets are still in flight, so theirs is
+`packets × spacing + timeout`. TCP, UDP echo, NTP, HTTP and SSH wait for each
+answer before sending the next request, so a timeout can be spent on every one
+of them and theirs is `(packets − 1) × max(spacing, timeout) + timeout`: ten
+packets spaced by 200 ms with a 3 s timeout take 30 s rather than 5 s, and need
+an interval to match. The check runs on write, so a target saved before this
+distinction was enforced keeps running and is flagged by the advice panel
+instead.
+
+A target measured every 30 minutes is handled correctly: the "current" window
+used for its status follows its interval instead of being stuck at 15 minutes.
 
 The **retention** can be set per target, in days, in *Keep measurements for*.
 Left at 0, the instance tiers apply. Those are a setting of their own, in
@@ -1036,6 +1047,9 @@ buckets one year, five-minute buckets three years, hourly and daily without
 limit. A test target has no business keeping ten years of daily aggregates,
 and only the operator can decide that. The purge runs every six hours and
 covers the raw passes, every rollup tier and the traceroutes of that target.
+A target's own limit keeps applying after it is archived. A limit it only
+inherits from its category stops at archiving, and needs approval as
+described above before it applies to a live target.
 
 ### What a target page shows
 
@@ -1771,7 +1785,11 @@ smokestack retention -roll-1m 7 -apply     # deletes it at the next purge
 
 ### The per-target setting is unchanged
 
-*Keep measurements for*, on a target or a category, still cuts every tier for
-that target at the same date, and still applies on top of these. A target
-asking for 30 days keeps 30 days at every resolution, whatever the instance
-keeps.
+*Keep measurements for* on a target still cuts every tier for that target at
+the same date, and still applies on top of these. A target asking for 30 days
+keeps 30 days at every resolution, whatever the instance keeps.
+
+On a category, the same setting only applies once it has been previewed and
+approved, target by target as they join; see *Parameters on a category,
+inherited by its targets* in §8. Until then the category's targets follow the
+instance tiers.

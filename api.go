@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -143,6 +144,8 @@ func (a *API) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("PATCH /api/v1/admin/categories/{id}", a.auth(a.categoriesPatch))
 	mux.HandleFunc("GET /api/v1/admin/categories/{id}/params", a.auth(a.categoryParamsGet))
 	mux.HandleFunc("PUT /api/v1/admin/categories/{id}/params", a.auth(a.categoryParamsPut))
+	mux.HandleFunc("POST /api/v1/admin/categories/{id}/retention/preview", a.need(RoleAdmin, a.categoryRetention))
+	mux.HandleFunc("PUT /api/v1/admin/categories/{id}/retention", a.need(RoleAdmin, a.categoryRetention))
 	mux.HandleFunc("POST /api/v1/admin/categories/{id}/reset", a.auth(a.categoryReset))
 	mux.HandleFunc("POST /api/v1/admin/categories/{id}/move", a.auth(a.categoriesMove))
 	mux.HandleFunc("DELETE /api/v1/admin/categories/{id}", a.auth(a.categoriesDelete))
@@ -391,7 +394,8 @@ func (a *API) series(w http.ResponseWriter, r *http.Request) {
 	// window answered from hourly buckets, which costs nothing in
 	// correctness — the key carries from and to — and quietly spends the
 	// cache on entries nobody hits twice.
-	_, step := pickTableFrom(from, to, now)
+	retention := a.store.RetentionConfig()
+	_, step := retention.pickTableFrom(from, to, now)
 	quant := step
 	if quant < 30 {
 		quant = 30
@@ -406,7 +410,7 @@ func (a *API) series(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var err error
-		s, err = a.store.Series(targetID, probeID, from, to, points)
+		s, err = a.store.seriesWithRetention(targetID, probeID, from, to, points, retention, now)
 		<-seriesSlots
 		if err != nil {
 			writeErr(w, 500, err.Error())
@@ -921,12 +925,14 @@ func (a *API) targetsPatch(w http.ResponseWriter, r *http.Request) {
 		// de ceux qui l'ont mise dans un ticket.
 		Slug *string `json:"slug"`
 		// Seuils propres a la cible. 0 remet la valeur de l'instance.
-		LossWarn  *float64 `json:"loss_warn"`
-		LossCrit  *float64 `json:"loss_crit"`
-		LatFactor *float64 `json:"lat_factor"`
-		CertOff   *bool    `json:"cert_off"`
-		DNSName   *string  `json:"dns_name"`
-		DNSType   *string  `json:"dns_type"`
+		LossWarn   *float64 `json:"loss_warn"`
+		LossCrit   *float64 `json:"loss_crit"`
+		LatFactor  *float64 `json:"lat_factor"`
+		CertOff    *bool    `json:"cert_off"`
+		DNSName    *string  `json:"dns_name"`
+		DNSType    *string  `json:"dns_type"`
+		HTTPPath   *string  `json:"http_path"`
+		HTTPScheme *string  `json:"http_scheme"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeErr(w, 400, err.Error())
@@ -942,6 +948,8 @@ func (a *API) targetsPatch(w http.ResponseWriter, r *http.Request) {
 	set(&t.Proto, in.Proto)
 	set(&t.DNSName, in.DNSName)
 	set(&t.DNSType, in.DNSType)
+	set(&t.HTTPPath, in.HTTPPath)
+	set(&t.HTTPScheme, in.HTTPScheme)
 	if in.Slug != nil {
 		want := slugify(*in.Slug)
 		if want == "" {
@@ -1085,6 +1093,16 @@ func (a *API) categoryParamsGet(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func writeCategoryError(w http.ResponseWriter, err error) {
+	var input categoryInputError
+	if errors.As(err, &input) {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	log.Printf("category update failed: %v", err)
+	writeErr(w, http.StatusInternalServerError, "could not save category settings")
+}
+
 // categoryParamsPut stores what a category lends to its targets. Dynamic
 // binding: the values are not copied anywhere, so changing them changes what
 // every inheriting target measures, at once. The answer says how many that
@@ -1101,16 +1119,7 @@ func (a *API) categoryParamsPut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := a.store.SetCategoryParams(id, p); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
-	// A category value that would make an inheriting target overrun its
-	// burst is refused before it takes effect, naming the target.
-	if bad, err := a.store.CategoryWouldBreak(id); err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	} else if bad != "" {
-		writeErr(w, 400, bad)
+		writeCategoryError(w, err)
 		return
 	}
 	go ovCache.build()
@@ -1137,7 +1146,7 @@ func (a *API) categoryReset(w http.ResponseWriter, r *http.Request) {
 	}
 	n, err := a.store.ResetToInherit(id, in.Fields)
 	if err != nil {
-		writeErr(w, 400, err.Error())
+		writeCategoryError(w, err)
 		return
 	}
 	go ovCache.build()

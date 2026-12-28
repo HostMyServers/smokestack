@@ -299,6 +299,10 @@ func OpenStore(dir string) (*Store, error) {
 	} {
 		addColumn(cfg, "categories", c)
 	}
+	addColumn(cfg, "targets", "retention_active INTEGER NOT NULL DEFAULT 0")
+	if _, err := cfg.Exec(categoryRetentionSchema); err != nil {
+		return nil, fmt.Errorf("category retention: %w", err)
+	}
 	// Where a probe measures from, in two columns rather than one. seen_address
 	// is what the service observes when the probe connects, which is right
 	// without anyone filling anything in; address is what the operator states,
@@ -314,6 +318,8 @@ func OpenStore(dir string) (*Store, error) {
 	addColumn(cfg, "targets", "primary_probe_id INTEGER NOT NULL DEFAULT 0")
 	addColumn(cfg, "targets", "dns_name TEXT NOT NULL DEFAULT ''")
 	addColumn(cfg, "targets", "dns_type TEXT NOT NULL DEFAULT ''")
+	addColumn(cfg, "targets", "http_path TEXT NOT NULL DEFAULT ''")
+	addColumn(cfg, "targets", "http_scheme TEXT NOT NULL DEFAULT ''")
 	// When this probe was last reported as silent, so that going quiet wakes
 	// somebody once rather than every minute. Cleared the moment it reports
 	// again, which is also what sends the notice that it is back.
@@ -454,6 +460,11 @@ type Target struct {
 	// Empty on every other protocol.
 	DNSName string `json:"dns_name,omitempty"`
 	DNSType string `json:"dns_type,omitempty"`
+	// HTTPPath : le chemin demande par une cible "http". Vide valant "/".
+	HTTPPath string `json:"http_path,omitempty"`
+	// HTTPScheme : "http" ou "https" quand l'exploitant le dit. Vide, le
+	// port decide, comme pour le detail de temps de reponse.
+	HTTPScheme string `json:"http_scheme,omitempty"`
 }
 
 type Category struct {
@@ -517,30 +528,30 @@ func (s *Store) CategoryParams() map[int64]TargetParams {
 	return out
 }
 
+// categoryInputError identifies a rejected edit, not a database failure.
+type categoryInputError struct{ error }
+
 // SetCategoryParams stores what the category lends to its targets. The
 // values are checked against the same limits as a target's own, so a
 // category cannot push a target into a state the target itself would have
 // been refused.
 func (s *Store) SetCategoryParams(id int64, p TargetParams) error {
 	if err := checkParams(p); err != nil {
-		return err
+		return categoryInputError{err}
 	}
-	_, err := s.cfg.Exec(
+	_, err := s.applyCategoryChange(id,
 		`UPDATE categories SET interval_s=?,packets=?,spacing_ms=?,timeout_ms=?,
 		        keep_days=?,trace_hours=?,loss_warn=?,loss_crit=?,lat_factor=?
 		  WHERE id=?`,
 		p.IntervalS, p.Packets, p.SpacingMs, p.TimeoutMs, p.KeepDays,
 		p.TraceHours, p.LossWarn, p.LossCrit, p.LatFactor, id)
-	if err == nil {
-		s.notifyTargets() // the probe picks up the new interval immediately
-	}
 	return err
 }
 
 // targetCols is the column list every target query shares, so adding a
 // column is one edit rather than five.
 const targetCols = `id,category_id,slug,title,host,proto,interval_s,packets,
-	        spacing_ms,timeout_ms,public,enabled,family,port,pin_ip,alerts_off,archived_at,trace_hours,hide_host,keep_days,loss_warn,loss_crit,lat_factor,cert_off,dc_check,primary_probe_id,dns_name,dns_type`
+	        spacing_ms,timeout_ms,public,enabled,family,port,pin_ip,alerts_off,archived_at,trace_hours,hide_host,keep_days,loss_warn,loss_crit,lat_factor,cert_off,dc_check,primary_probe_id,dns_name,dns_type,http_path,http_scheme`
 
 // inheritableFields maps the name the interface uses to the column it
 // clears. Only these can be inherited; the host, the protocol, the port and
@@ -574,52 +585,67 @@ func (s *Store) InheritCounts(catID int64) map[string]int {
 // category parameter would change nothing and look broken.
 func (s *Store) ResetToInherit(catID int64, fields []string) (int64, error) {
 	if len(fields) == 0 {
-		return 0, fmt.Errorf("name at least one parameter to reset")
+		return 0, categoryInputError{fmt.Errorf("name at least one parameter to reset")}
 	}
 	set := make([]string, 0, len(fields))
 	for _, f := range fields {
 		col, ok := inheritableFields[f]
 		if !ok {
-			return 0, fmt.Errorf("%q is not a parameter a category can lend", f)
+			return 0, categoryInputError{fmt.Errorf("%q is not a parameter a category can lend", f)}
 		}
 		set = append(set, col+"=0")
 	}
-	res, err := s.cfg.Exec(`UPDATE targets SET `+strings.Join(set, ",")+
+	return s.applyCategoryChange(catID, `UPDATE targets SET `+strings.Join(set, ",")+
 		` WHERE category_id=? AND archived_at=0`, catID)
+}
+
+// Both changing a category and resetting target overrides can invalidate a
+// burst. Read the proposed values through the same transaction so a rejected
+// change is never visible to the probe, even briefly.
+func (s *Store) applyCategoryChange(catID int64, query string, args ...any) (int64, error) {
+	tx, err := s.cfg.Begin()
 	if err != nil {
 		return 0, err
 	}
-	n, _ := res.RowsAffected()
-	s.notifyTargets()
-	return n, nil
-}
-
-// CategoryWouldBreak reports the first target of a category that its current
-// parameters would push outside the limits — a 10-second interval lent to a
-// 20-packet target, say. It returns an empty string when all of them hold.
-func (s *Store) CategoryWouldBreak(catID int64) (string, error) {
-	rows, err := s.cfg.Query(`SELECT `+targetCols+
+	defer tx.Rollback()
+	res, err := tx.Exec(query, args...)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	params, err := scanParams(tx.QueryRow(`SELECT `+catParamCols+` FROM categories WHERE id=?`, catID).Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, categoryInputError{errors.New("unknown category")}
+	}
+	if err != nil {
+		return 0, err
+	}
+	rows, err := tx.Query(`SELECT `+targetCols+
 		` FROM targets WHERE category_id=? AND archived_at=0`, catID)
 	if err != nil {
-		return "", err
+		return 0, err
 	}
-	defer rows.Close()
 	ts, err := scanTargets(rows)
+	rows.Close()
 	if err != nil {
-		return "", err
+		return 0, err
 	}
-	params := s.CategoryParams()[catID]
 	shipped := shippedParams()
 	for _, t := range ts {
-		eff := *t
-		eff.inherit(params)
-		eff.inherit(shipped)
-		if err := checkTarget(&eff); err != nil {
-			return fmt.Sprintf("these values do not work for %s (%s): %v",
-				t.Title, t.Slug, err), nil
+		t.inherit(params)
+		t.inherit(shipped)
+		if err := checkTarget(t); err != nil {
+			return 0, categoryInputError{fmt.Errorf("these values do not work for %s (%s): %w", t.Title, t.Slug, err)}
 		}
 	}
-	return "", nil
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	s.notifyTargets()
+	return n, nil
 }
 
 // inherit fills the zero fields of a target from its category. It is the
@@ -724,7 +750,7 @@ func scanTargets(rows *sql.Rows) ([]*Target, error) {
 			&t.Proto, &t.IntervalS, &t.Packets, &t.SpacingMs, &t.TimeoutMs,
 			&pub, &en, &t.Family, &t.Port, &t.PinIP, &off, &t.ArchivedAt, &t.TraceHours, &hide, &t.KeepDays,
 			&t.LossWarn, &t.LossCrit, &t.LatFactor, &certOff, &t.DCCheck, &t.PrimaryProbeID,
-			&t.DNSName, &t.DNSType); err != nil {
+			&t.DNSName, &t.DNSType, &t.HTTPPath, &t.HTTPScheme); err != nil {
 			return nil, err
 		}
 		t.Public, t.Enabled, t.AlertsOff = pub == 1, en == 1, off == 1
@@ -1313,7 +1339,7 @@ func normalizeHost(raw string) (string, error) {
 // The protocols a target may be measured with. One list, so that adding one
 // is a single edit and so that nothing can be stored that Prober.Run would
 // not recognise.
-var knownProtos = []string{"icmp", "tcp", "udp", "dns"}
+var knownProtos = []string{"icmp", "tcp", "udp", "dns", "ntp", "http", "ssh"}
 
 func validProto(p string) bool {
 	for _, k := range knownProtos {
@@ -1322,6 +1348,19 @@ func validProto(p string) bool {
 		}
 	}
 	return false
+}
+
+// ICMP and DNS send a burst while earlier packets are still in flight.
+// The other protocols wait for each answer before sending the next request.
+// Their spacing is a minimum between starts, so a timeout can consume it.
+func (t *Target) burstMillis() int64 {
+	n, gap, timeout := int64(t.Packets), int64(t.SpacingMs), int64(t.TimeoutMs)
+	switch t.Proto {
+	case "", "icmp", "dns":
+		return n*gap + timeout
+	default:
+		return max(n-1, 0)*max(gap, timeout) + timeout
+	}
 }
 
 func checkTarget(t *Target) error {
@@ -1375,6 +1414,11 @@ func checkTarget(t *Target) error {
 	}
 	if !validProto(t.Proto) {
 		return fmt.Errorf("protocol must be one of %s", strings.Join(knownProtos, ", "))
+	}
+	if t.Proto == "http" {
+		if _, err := httpURL(t); err != nil {
+			return err
+		}
 	}
 	if t.Proto == "tcp" {
 		if t.Port == 0 {
@@ -1443,9 +1487,14 @@ func checkTarget(t *Target) error {
 	if t.LatFactor != 0 && (t.LatFactor < 1.05 || t.LatFactor > 100) {
 		return fmt.Errorf("lat_factor must be 0 (instance default) or between 1.05 and 100")
 	}
-	if t.IntervalS > 0 && t.Packets > 0 &&
-		int64(t.Packets*t.SpacingMs+t.TimeoutMs) > t.IntervalS*1000*3/4 {
-		return fmt.Errorf("packets x spacing_ms + timeout_ms exceeds 75%% of the interval")
+	// Bound inputs before converting to durations or multiplying by the
+	// packet count. No individual delay can fit beyond a day's interval.
+	if t.SpacingMs > 86400000 || t.TimeoutMs > 86400000 {
+		return fmt.Errorf("spacing_ms and timeout_ms must not exceed one day")
+	}
+	if t.IntervalS > 0 && t.Packets > 0 && t.burstMillis() > t.IntervalS*750 {
+		return fmt.Errorf("%s burst can take %d ms, exceeding 75%% of the interval (%d ms): "+
+			"increase interval_s or reduce packets, spacing_ms or timeout_ms", t.Proto, t.burstMillis(), t.IntervalS*750)
 	}
 	return nil
 }
@@ -1486,10 +1535,10 @@ func (s *Store) UpdateTarget(t *Target) error {
 	_, err := s.cfg.Exec(
 		`UPDATE targets SET category_id=?,slug=?,title=?,host=?,proto=?,family=?,interval_s=?,packets=?,
 		        spacing_ms=?,timeout_ms=?,public=?,enabled=?,port=?,pin_ip=?,alerts_off=?,trace_hours=?,hide_host=?,keep_days=?,
-		        loss_warn=?,loss_crit=?,lat_factor=?,cert_off=?,dc_check=?,dns_name=?,dns_type=? WHERE id=?`,
+		        loss_warn=?,loss_crit=?,lat_factor=?,cert_off=?,dc_check=?,dns_name=?,dns_type=?,http_path=?,http_scheme=? WHERE id=?`,
 		t.CategoryID, t.Slug, t.Title, t.Host, t.Proto, t.Family, t.IntervalS, t.Packets,
 		t.SpacingMs, t.TimeoutMs, b2i(t.Public), b2i(t.Enabled), t.Port, t.PinIP, b2i(t.AlertsOff), t.TraceHours, b2i(t.HideHost), t.KeepDays,
-		t.LossWarn, t.LossCrit, t.LatFactor, b2i(t.CertOff), t.DCCheck, t.DNSName, t.DNSType, t.ID)
+		t.LossWarn, t.LossCrit, t.LatFactor, b2i(t.CertOff), t.DCCheck, t.DNSName, t.DNSType, t.HTTPPath, t.HTTPScheme, t.ID)
 	if err != nil {
 		return slugError(err, t.Slug)
 	}
@@ -1518,12 +1567,12 @@ func (s *Store) CreateTarget(t *Target) (int64, error) {
 	res, err := s.cfg.Exec(
 		`INSERT INTO targets(category_id,slug,title,host,proto,interval_s,packets,
 		                     spacing_ms,timeout_ms,public,enabled,created_at,family,port,pin_ip,alerts_off,trace_hours,hide_host,keep_days,
-		                     loss_warn,loss_crit,lat_factor,cert_off,dc_check,dns_name,dns_type)
-		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		                     loss_warn,loss_crit,lat_factor,cert_off,dc_check,dns_name,dns_type,http_path,http_scheme)
+		 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		t.CategoryID, t.Slug, t.Title, t.Host, t.Proto, t.IntervalS, t.Packets,
 		t.SpacingMs, t.TimeoutMs, b2i(t.Public), b2i(t.Enabled), time.Now().Unix(), t.Family, t.Port,
 		t.PinIP, b2i(t.AlertsOff), t.TraceHours, b2i(t.HideHost), t.KeepDays,
-		t.LossWarn, t.LossCrit, t.LatFactor, b2i(t.CertOff), t.DCCheck, t.DNSName, t.DNSType)
+		t.LossWarn, t.LossCrit, t.LatFactor, b2i(t.CertOff), t.DCCheck, t.DNSName, t.DNSType, t.HTTPPath, t.HTTPScheme)
 	if err != nil {
 		return 0, slugError(err, t.Slug)
 	}
@@ -1923,37 +1972,77 @@ func (s *Store) Purge(now int64) error {
 	return s.purgePerTarget(now)
 }
 
-// purgePerTarget applies the retention a target asked for, tighter than the
-// instance tiers: a test target has no business keeping ten years of daily
-// aggregates, and nothing else should decide that for the operator.
+// A target's own limit applies whether or not it is archived, as it always
+// has. Category limits apply only to live targets that were approved.
+const targetRetentionQuery = `SELECT t.id, CASE WHEN t.keep_days > 0 THEN t.keep_days ELSE c.keep_days END
+		FROM targets t LEFT JOIN categories c ON c.id=t.category_id
+		WHERE (t.keep_days>0 OR (t.archived_at=0 AND t.keep_days=0
+			AND t.retention_active=1 AND c.keep_days BETWEEN 1 AND 3650))`
+
 func (s *Store) purgePerTarget(now int64) error {
-	rows, err := s.cfg.Query(`SELECT id,keep_days FROM targets WHERE keep_days>0`)
+	rows, err := s.cfg.Query(targetRetentionQuery)
 	if err != nil {
 		return err
 	}
-	type lim struct {
-		id   int64
-		days int
-	}
-	var list []lim
+	var ids []int64
 	for rows.Next() {
-		var l lim
-		if rows.Scan(&l.id, &l.days) == nil {
-			list = append(list, l)
+		var id int64
+		var days int
+		if err := rows.Scan(&id, &days); err != nil {
+			rows.Close()
+			return err
 		}
+		ids = append(ids, id)
 	}
 	rows.Close()
-	for _, l := range list {
-		cut := now - int64(l.days)*86400
-		for _, tbl := range []string{"samples", "roll_1m", "roll_5m", "roll_1h", "roll_1d"} {
-			if _, err := s.mxw.Exec(fmt.Sprintf(
-				`DELETE FROM %s WHERE target_id=? AND bucket < ?`, tbl), l.id, cut); err != nil {
-				return err
-			}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if err := s.purgeTargetHistory(id, now); err != nil {
+			return err
 		}
-		s.mxw.Exec(`DELETE FROM traceroutes WHERE target_id=? AND ts < ?`, l.id, cut)
 	}
 	return nil
+}
+
+// Config and measurements live in separate databases. Reserve the config
+// writer for one target at a time so an archive or move cannot race a
+// deletion based on an earlier scan. Readers can continue in WAL mode.
+func (s *Store) purgeTargetHistory(id, now int64) error {
+	ctx := context.Background()
+	conn, err := s.cfg.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err = conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	defer conn.ExecContext(ctx, "ROLLBACK")
+	var days int
+	err = conn.QueryRowContext(ctx, targetRetentionQuery+" AND t.id=?", id).Scan(&id, &days)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	tx, err := s.mxw.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	cut := now - int64(days)*86400
+	for _, tbl := range retentionTiers {
+		if _, err := tx.Exec(fmt.Sprintf("DELETE FROM %s WHERE target_id=? AND bucket < ?", tbl), id, cut); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec("DELETE FROM traceroutes WHERE target_id=? AND ts < ?", id, cut); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // --------------------------------------------------------------- lecture
@@ -2010,33 +2099,25 @@ func tierOf(table string) int {
 	return 0
 }
 
-// tierFrom returns the index in cascade of the finest tier the span justifies
-// that still holds the start of the window.
-//
-// The span alone cannot say this. Three hours is a samples-sized window, but
-// samples is kept 48 h, so three hours taken three days ago reads an empty
-// table and the page announces a target that has never been measured (#114).
-// A window ending now keeps reading exactly the table it reads today; only
-// one reaching further back than its tier's retention moves to the next.
-//
-// Retention is nominal here: the instance tiers and the clock, no query. A
-// target with its own keep_days may hold nothing that old in any table, which
-// this cannot know and Series handles when the read comes back empty.
-func tierFrom(from, to, now int64) int {
-	table, _ := pickTable(to - from)
+// coveringTier starts at the desired resolution and moves to a coarser
+// table if the purge policy cuts through the requested window. An empty
+// result check alone misses a tier that still holds recent measurements.
+func (c RetentionConfig) coveringTier(table string, from, now int64) int {
+	days := c.Days()
 	i := tierOf(table)
-	// Walk coarser while the tier no longer reaches back to `from`. The last
-	// tier is kept for ever, so this always terminates on it at the latest.
-	for i+1 < len(cascade) && cascade[i].keep > 0 && from < now-cascade[i].keep {
+	for i+1 < len(cascade) && days[i] > 0 && from < now-int64(days[i])*86400 {
 		i++
 	}
 	return i
 }
 
-// pickTableFrom is tierFrom named by table and step, for callers that want
-// the resolution rather than the tier.
-func pickTableFrom(from, to, now int64) (string, int64) {
-	g := cascade[tierFrom(from, to, now)]
+func (c RetentionConfig) tierFrom(from, to, now int64) int {
+	table, _ := pickTable(to - from)
+	return c.coveringTier(table, from, now)
+}
+
+func (c RetentionConfig) pickTableFrom(from, to, now int64) (string, int64) {
+	g := cascade[c.tierFrom(from, to, now)]
 	return g.table, g.secs
 }
 
@@ -2090,6 +2171,10 @@ func (s *Store) seriesRows(table string, targetID, probeID, from, to int64) ([]s
 // (0 = sans limite) fusionne les points consecutifs pour alleger la
 // reponse, sans fausser les percentiles.
 func (s *Store) Series(targetID, probeID, from, to int64, maxPoints int) (*Series, error) {
+	return s.seriesWithRetention(targetID, probeID, from, to, maxPoints, s.RetentionConfig(), time.Now().Unix())
+}
+
+func (s *Store) seriesWithRetention(targetID, probeID, from, to int64, maxPoints int, retention RetentionConfig, now int64) (*Series, error) {
 	// The nominal tier can still come back empty when the target carries its
 	// own keep_days, which tierFrom cannot see. Walking on costs one indexed
 	// query per coarser tier, and only in that case: a window that holds
@@ -2097,7 +2182,7 @@ func (s *Store) Series(targetID, probeID, from, to int64, maxPoints int) (*Serie
 	var table string
 	var step int64
 	var list []seriesRow
-	for i := tierFrom(from, to, time.Now().Unix()); ; i++ {
+	for i := retention.tierFrom(from, to, now); ; i++ {
 		table, step = cascade[i].table, cascade[i].secs
 		rows, err := s.seriesRows(table, targetID, probeID, from, to)
 		if err != nil {

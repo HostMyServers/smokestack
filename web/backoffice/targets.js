@@ -6,15 +6,15 @@ const FAMILY={0:"auto",4:"IPv4",6:"IPv6"};
 const DNS_TYPES=["NS","SOA","A","AAAA","MX","TXT"];
 // The port each protocol starts from. One left over from the previous protocol is replaced on a switch, so
 // a UDP echo target turned into a DNS one does not go on querying port 7.
-const DEFAULT_PORT={udp:"7",dns:"53"};
+const DEFAULT_PORT={udp:"7",dns:"53",ntp:"123",http:"443",ssh:"22"};
 const COMMON_PORTS=[[443,"HTTPS"],[80,"HTTP"],[22,"SSH"],[53,"DNS"],[25,"SMTP"],[587,"SMTP submission"],[179,"BGP"],[3306,"MySQL"],[5432,"PostgreSQL"],[8080,"HTTP alt"]];
 let EDIT=null;   // target being edited, null when creating
 
 async function viewTargets(m){
   const editing=!!EDIT;
   H.render(m,html`<h2>Targets and categories</h2>
-    <p class="lead">A burst must fit in its interval: packets × spacing + timeout must stay
-      below 75 % of the interval. At 30 s, use 10 packets spaced by 200 ms.
+    <p class="lead">A burst can use up to 75 % of its interval. ICMP and DNS can have several
+      packets in flight. TCP, UDP echo, NTP, HTTP and SSH wait for each reply, so allow a timeout per request. Spacing is the minimum time between starts.
       A <strong>private</strong> target is measured like any other but never appears on the public
       site: useful for tests, for internal addresses, or for a customer link.</p>
 
@@ -43,11 +43,40 @@ async function viewTargets(m){
         <div class="field"><label>Host or IP address</label><input id="thost" placeholder="192.0.2.1 or 2001:db8::1"></div>
         <div class="field"><label>Protocol</label><select id="tproto">
           <option value="icmp">ICMP</option><option value="tcp">TCP connect</option>
-          <option value="udp">UDP echo</option><option value="dns">DNS query</option></select></div>
+          <option value="udp">UDP echo</option><option value="dns">DNS query</option>
+          <option value="ntp">NTP</option><option value="http">HTTP</option><option value="ssh">SSH</option></select></div>
         <div class="field" id="portfield" hidden><label id="portlabel">TCP port</label>
           <input id="tport" list="ports" placeholder="443">
           <datalist id="ports">${COMMON_PORTS.map(([p,l])=>html`<option value="${p}">${p} — ${l}</option>`)}</datalist>
           <div id="portnote" style="font-size:11px;color:var(--ink3);margin-top:3px" hidden>Port 7 is the RFC 862 echo port, which a Junos probe-server listens on. A receiver can be told to use the 49160–65535 range instead.</div></div>
+        <div class="field" id="httppathfield" hidden><label>Path</label>
+          <input id="thttppath" class="mono" placeholder="/">
+          <div style="font-size:11px;color:var(--ink3);margin-top:3px">What is timed is the request going out
+            and the response's headers coming back — the first byte, not the download. A slow body does not
+            move the figure, which is what keeps an HTTP target on the same axis as an ICMP one. A redirect is
+            an answer and is not followed. 4xx and 5xx are loss, with the status in the reason under the
+            target. Prefer a small path a server answers cheaply: a health endpoint rather than a home page.</div></div>
+        <div class="field" id="httpschemefield" hidden><label>Scheme</label>
+          <select id="thttpscheme">
+            <option value="">From the port (443 and the usual TLS ports mean https)</option>
+            <option value="https">Always https</option>
+            <option value="http">Always http</option></select>
+          <div style="font-size:11px;color:var(--ink3);margin-top:3px">The certificate is verified either way.
+            A figure measured over a connection that accepted any certificate would not be the path a visitor
+            takes.</div></div>
+        <div class="field" id="sshnote" hidden><label>What is measured</label>
+          <div style="font-size:11px;color:var(--ink3)">The connection and the identification string the
+            server sends of its own accord — the exchange a client waits through before it can do anything.
+            <strong>Nothing is ever sent</strong>: no key exchange is started and no authentication attempted,
+            so this leaves nothing in the auth log and trips no rate limiter watching for failed logins. It
+            sees what a TCP connect cannot: an sshd that accepts the connection and is too wedged to greet,
+            which a port check reads as healthy.</div></div>
+        <div class="field" id="ntpnote" hidden><label>What is measured</label>
+          <div style="font-size:11px;color:var(--ink3)">A client request, timed like any other round trip,
+            so an NTP target stays comparable with an ICMP one. The reply also says what the server thinks of
+            itself: a clock that answers quickly while reporting stratum 16, or an unsynchronised leap
+            indicator, is recorded as a failure rather than as a healthy round trip. Stratum 0 means it
+            refused this client — too often, or not welcome — and the reason under the target says which.</div></div>
         <div class="field" id="dnsnamefield" hidden><label>Query name</label>
           <input id="tdnsname" class="mono" placeholder=".">
           <div style="font-size:11px;color:var(--ink3);margin-top:3px">One query per packet, recursion desired.
@@ -74,8 +103,9 @@ async function viewTargets(m){
           <input id="tiv" type="number" min="10" max="86400" placeholder="—" list="ivs">
           <datalist id="ivs">${[[30,"30 s"],[60,"1 min"],[120,"2 min"],[300,"5 min"],[600,"10 min"],
             [1800,"30 min"],[3600,"1 hour"]].map(([v,l])=>html`<option value="${v}">${l}</option>`)}</datalist>
-          <div style="font-size:11px;color:var(--ink3);margin-top:3px">The burst must fit:
-            packets × spacing + timeout under 75 % of the interval.</div></div>
+          <div style="font-size:11px;color:var(--ink3);margin-top:3px">For ICMP and DNS, keep
+            packets × spacing + timeout within 75 % of the interval. For TCP, UDP echo, NTP, HTTP and SSH, use
+            (packets − 1) × max(spacing, timeout) + timeout for the same limit.</div></div>
         <div class="field"><label>Keep measurements for (days, 0 = instance tiers)</label>
           <input id="tkeep" type="number" min="0" max="3650" value="0"></div>
         <div class="field"><label>Warn above this loss (%, 0 = instance default)</label>
@@ -166,6 +196,9 @@ async function viewTargets(m){
           that leaves the field empty. Changing it changes what those targets measure, at once —
           the count next to each field is how many that is right now. Empty means the category lends
           nothing and the target keeps what it has.</p>
+        <p class="note">Keep (days) needs separate approval. Save it first, then preview the loss.
+          Changing the number suspends category retention until you apply it again.
+          New and moved targets also need approval. Individual limits and instance tiers still apply.</p>
         <div class="row2">${[["interval_s","Interval (s)",10,86400,1],
                              ["packets","Packets",3,50,1],
                              ["spacing_ms","Spacing (ms)",0,60000,1],
@@ -181,6 +214,7 @@ async function viewTargets(m){
               value="${(c.params&&c.params[k])||""}" placeholder="—"></div>`)}</div>
         <div class="acts">
           <button class="btn p s" data-cpsave="${c.id}">Save parameters</button>
+          <button class="btn s" data-cretention="${c.id}">Preview saved retention…</button>
           <button class="btn s" data-cpreset="${c.id}"
             title="Clear these fields on every target of the category, so its values apply">
             Make its targets inherit…</button></div></td></tr>`)}</tbody></table>`:html`<div class="empty">No category yet.</div>`);
@@ -213,6 +247,19 @@ async function viewTargets(m){
     try{const r=await api("PUT","/api/v1/admin/categories/"+id+"/params",body);
       toast("Parameters saved");render();}catch(e){toast(e.message,true);}
   });
+  document.querySelectorAll("[data-cretention]").forEach(b=>b.onclick=async()=>{
+    const id=b.dataset.cretention, path="/api/v1/admin/categories/"+id+"/retention";
+    try{
+      const p=await api("POST",path+"/preview",{});
+      if(!p.targets){toast("No targets awaiting approval");return;}
+      const loss=p.changes.map(c=>c.table+": "+c.rows+" rows ("+c.from+" → "+c.to+")").join("\n");
+      if(!confirm("Apply the saved "+p.days+"-day limit to "+p.targets+" target(s)?\n"+
+        "Additional rows lost at the next purge (estimate):\n"+loss+
+        "\n\nDeletion is permanent. Daily history cannot be restored from expired samples."))return;
+      await api("PUT",path,{token:p.token});
+      toast("Retention applied");render();
+    }catch(e){toast(e.message,true);}
+  });
   document.querySelectorAll("[data-cpreset]").forEach(b=>b.onclick=async()=>{
     const id=b.dataset.cpreset;
     const fields=["interval_s","packets","spacing_ms","timeout_ms","keep_days","trace_hours",
@@ -220,7 +267,7 @@ async function viewTargets(m){
         (document.getElementById("cp-"+id+"-"+k).value||"").trim()!=="");
     if(!fields.length){toast("Set a value on this category first",true);return;}
     if(!confirm("Clear "+fields.join(", ")+" on every target of this category, so the category's "+
-      "values apply to all of them? Measurements are untouched; only what the next one does changes."))
+      "values apply to all of them? Newly inherited retention needs separate approval."))
       return;
     try{const r=await api("POST","/api/v1/admin/categories/"+id+"/reset",{fields});
       toast(r.targets+" target(s) now inherit");render();}catch(e){toast(e.message,true);}
@@ -259,11 +306,14 @@ async function viewTargets(m){
   // one-line gap that would have shipped a protocol with no way to set the port it measures.
   let lastProto=null;
   const syncProto=()=>{
-    const p=$("#tproto").value, needsPort=p==="tcp"||p==="udp"||p==="dns";
+    const p=$("#tproto").value, needsPort=p==="tcp"||p==="udp"||p==="dns"||p==="ntp"||p==="http"||p==="ssh";
     $("#portfield").hidden=!needsPort;
-    $("#portlabel").textContent={udp:"UDP port",dns:"DNS port"}[p]||"TCP port";
+    $("#portlabel").textContent={udp:"UDP port",dns:"DNS port",ntp:"NTP port",http:"HTTP port",ssh:"SSH port"}[p]||"TCP port";
     $("#portnote").hidden=p!=="udp";
     $("#dnsnamefield").hidden=$("#dnstypefield").hidden=p!=="dns";
+    $("#ntpnote").hidden=p!=="ntp";
+    $("#httppathfield").hidden=$("#httpschemefield").hidden=p!=="http";
+    $("#sshnote").hidden=p!=="ssh";
     const port=$("#tport").value;
     if(DEFAULT_PORT[p]&&(!port||port===DEFAULT_PORT[lastProto])) $("#tport").value=DEFAULT_PORT[p];
     lastProto=p;
@@ -273,6 +323,7 @@ async function viewTargets(m){
     $("#tcat").value=EDIT.category_id; $("#ttitle").value=EDIT.title; $("#thost").value=EDIT.host;
     $("#tproto").value=EDIT.proto; $("#tport").value=EDIT.port||""; $("#tfam").value=String(EDIT.family||0);
     $("#tdnsname").value=EDIT.dns_name||""; $("#tdnstype").value=EDIT.dns_type||"NS";
+    $("#thttppath").value=EDIT.http_path||""; $("#thttpscheme").value=EDIT.http_scheme||"";
     $("#tlw").value=EDIT.loss_warn||0; $("#tlc").value=EDIT.loss_crit||0; $("#tlf").value=EDIT.lat_factor||0;
     // Auto is no longer offered for a new target; a target that already has
     // it keeps it visible, so editing something else does not silently
@@ -375,6 +426,8 @@ async function viewTargets(m){
       port:$("#portfield").hidden?0:parseInt($("#tport").value||"0",10),
       dns_name:$("#tproto").value==="dns"?$("#tdnsname").value.trim():"",
       dns_type:$("#tproto").value==="dns"?$("#tdnstype").value:"",
+      http_path:$("#tproto").value==="http"?$("#thttppath").value.trim():"",
+      http_scheme:$("#tproto").value==="http"?$("#thttpscheme").value:"",
       interval_s:num0($("#tiv").value), keep_days:parseInt($("#tkeep").value||"0",10),
       packets:num0($("#tpk").value), spacing_ms:num0($("#tsp").value), timeout_ms:num0($("#tto").value),
       pin_ip:$("#tpin").value.trim(), alerts_off:!$("#talert").checked,

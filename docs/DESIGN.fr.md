@@ -432,16 +432,26 @@ passe reste, et le silence s'y lit.
 
 ## Garde-fous
 
-La création de cible refuse une rafale qui ne tient pas dans son
-intervalle : `packets × spacing_ms + timeout_ms` doit rester sous 75 %
-de `interval_s`. À 30 secondes, cela impose 10 paquets espacés de 200 ms
-plutôt que les 20 paquets par seconde de SmokePing.
+La création de cible refuse une rafale qui ne tient pas dans 75 % de
+`interval_s`, et le coût d'une rafale dépend du protocole. ICMP et DNS
+émettent pendant que les paquets précédents sont encore en vol : leur rafale
+vaut `packets × spacing_ms + timeout_ms` et, à 30 secondes, cela impose 10
+paquets espacés de 200 ms plutôt que les 20 paquets par seconde de SmokePing.
+TCP, l'écho UDP, NTP, HTTP et SSH attendent chaque réponse : un délai
+d'attente peut être consommé à chaque requête, et leur rafale vaut
+`(packets − 1) × max(spacing_ms, timeout_ms) + timeout_ms` — les mêmes 10
+paquets espacés de 200 ms, avec un délai de 3 s, prennent 30 s et non 5 s, et
+ne tiennent pas dans un intervalle de 30 s. Le contrôle s'applique à
+l'écriture : une cible enregistrée avant cette distinction continue de
+fonctionner et c'est le panneau de conseils qui la signale.
 
 ## Cibles DNS
 
 Un résolveur peut continuer de répondre à l'ICMP depuis son noyau pendant que
-chaque requête attend l'expiration du client : c'est ainsi qu'une panne est
-passée inaperçue sur une instance de production. Une cible `dns` envoie une
+chaque requête attend l'expiration du client, si bien qu'un ping ne dit rien de
+sa capacité à résoudre ; sur une instance de production, un résolveur en panne
+pendant plus d'une heure ne s'est vu que sous forme de pertes sur les cibles
+qui dépendaient de lui. Une cible `dns` envoie une
 requête par paquet, en UDP, récursion demandée, pour le `dns_name` et le
 `dns_type` qu'elle indique — `. NS` par défaut, la requête d'amorçage à
 laquelle tout résolveur récursif répond depuis son cache : le chiffre est celui

@@ -2,6 +2,54 @@
 
 Versions are published as signed releases; servers with automatic updates install the newest one directly, whatever versions came in between. The release workflow reads a section straight out of this file and publishes it as the release notes, so how an entry is written matters — see [DEPLOY.md § 6](DEPLOY.md#6-publishing-your-own-releases).
 
+## Unreleased
+
+- **The binaries are built with Go 1.26.12, which fixes five standard library advisories.**
+
+  0.6.17 was built with 1.26.11. Four of the five are excessive CPU or allocation in `net/http`, `net/http/httputil` and `mime/multipart` (GO-2026-7051, GO-2026-7052, GO-2026-7037, GO-2026-7039), reachable from the web interface, the federation client, the updater and the alert webhooks. The fifth, GO-2026-7049, could send an HTTPS request unencrypted after a plain HTTP one through the same `https://` proxy; an instance that sets no such proxy is not exposed.
+
+  Nothing in the configuration works around them, so this release is the fix.
+
+- **A target can be an HTTP endpoint, an SSH server or an NTP clock.**
+
+  - **HTTP** times the first byte of the response, not the download, so the figure stays comparable with an ICMP one. A redirect is an answer and is not followed, 4xx and 5xx are loss, and the certificate is verified. The path and the scheme are set per target.
+  - **SSH** times the connection and the server's greeting. Nothing is ever sent, so it leaves no failed login behind. An sshd that accepts connections and is too wedged to greet reads as the failure it is.
+  - **NTP** times a client request. A clock that answers quickly while reporting itself unsynchronised is recorded as a failure.
+
+  **Upgrade remote probes before giving them one of these targets.** One from 0.6.16 or 0.6.17 reports an unknown protocol and measures nothing; an older one pings the host and graphs it under the wrong label.
+
+- **A category's *Keep measurements for* deletes nothing until an administrator approves a counted preview.**
+
+  The value was accepted, displayed and inherited everywhere except in the purge, which never read it. Applying it on upgrade would have deleted history nobody had agreed to lose, so it now takes a preview of the targets and rows at risk, then an approval that covers exactly those targets.
+
+  Changing the duration, moving a target, archiving it or restoring it withdraws the approval, and archived targets are outside category retention. A target's own limit applies as it always has.
+
+- **The burst budget describes the protocol it is checking.**
+
+  `packets × spacing + timeout` holds for ICMP and DNS, which do not wait between packets. TCP, UDP echo, NTP, HTTP and SSH wait for each answer, so their worst case is `(packets − 1) × max(spacing, timeout) + timeout`. A target could pass the check and still overrun its interval exactly while it was down.
+
+  **Existing targets keep running.** The check applies on write, so saving a target or a category accepted before can now be refused, naming the target; the advice panel suggests an interval that fits.
+
+- **Each ICMP reply is counted once, and each packet is timed against its own deadline.**
+
+  A duplicate or late reply could be counted as the answer to a packet that was lost, so a pass could report less loss than it suffered. Targets with long bursts may show slightly more loss from this version on. That step in the graph is the correction, not a change in the path.
+
+- **Graphs and availability follow the configured retention instead of the values compiled into the binary.**
+
+  A resolution that was partly purged was still read, so the older part of a window was dropped rather than drawn from the coarser resolution that covers it.
+
+- **A category edit that cannot be applied is rolled back before the probes hear about it.**
+
+  It was written and sent to the probes first and refused afterwards, with nothing undoing it.
+
+- **A purge that fails says so, naming the target, instead of carrying on quietly.**
+
+  One bad row stops the rest of that run. The next one follows six hours later.
+
+- **The container image installs the current Alpine security patches when it is built.**
+
+  Three fixed OpenSSL and BusyBox advisories had stayed in the image. None was reachable through smokestack. The SQLite engine also goes from 1.61.1 to 1.64.0.
+
 ## 0.6.17
 
 **DNS resolvers are measured on real queries, scripts get API keys of their own, and an instance can be read from Prometheus, an Atom feed or a badge embedded anywhere.** The operator can also take the Federation, Host network and Pairing pages off the public site.

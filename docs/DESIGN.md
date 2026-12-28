@@ -123,6 +123,20 @@ Default retention, settable per tier by the operator: raw samples 48 h,
 forever. A tier may not be kept for less than the window that rolls it up,
 nor for less than the tier below it.
 
+**NTP.** A 48-byte client request to port 123, timed the way every other
+protocol here is timed, so an NTP target stays comparable with an ICMP one.
+Deliberately not NTP's own offset formula: the offset is a different quantity
+and does not belong on the same axis as a round trip.
+
+What the round trip cannot show, the reply does. A server answering in two
+milliseconds at stratum 16, or with its leap indicator saying its own clock is
+adrift, is not a clock, and that is recorded as a failure rather than graphed
+as a healthy two milliseconds. Stratum 0 is a refusal — polling too often, or
+not welcome — and the four-character reference id says which. The correlation
+between a request and its reply is the protocol's own: a server copies the
+client's transmit timestamp into the origin field, so a late reply cannot be
+timed against the wrong request.
+
 ## 5. Storage
 
 Two SQLite databases in the data directory:
@@ -509,8 +523,9 @@ move between ICMP and TCP without rewriting its address; older targets stored
 as `host:port` are migrated on start.
 
 **DNS targets.** A resolver can keep answering ICMP from its kernel while
-every query waits out the client's timeout, which is how one went unnoticed
-on a production instance. A `dns` target sends one query per packet over UDP,
+every query waits out the client's timeout, so a ping says nothing about
+whether it resolves; on a production instance, one failing for over an hour
+showed only as loss on the targets that depended on it. A `dns` target sends one query per packet over UDP,
 recursion desired, for the `dns_name` and `dns_type` it states — `. NS` by
 default, the priming query every recursive resolver answers from its cache,
 so the figure is the resolver's and no third party's name is looked up. The
@@ -537,19 +552,122 @@ field the caller did not send, and a target hiding its address hides its query
 name from the public tree as well. A double-check request has no room for a
 query, so DNS targets are refused there, and the breakdown stays TCP-only.
 
+**HTTP targets.** What is timed is the request going out and the response's
+headers coming back — the first byte — and not the transfer of the body. That
+is the design, so it is worth the reason rather than the statement.
+
+A full download, which is what SmokePing's HTTP probes measure, is dominated
+by the weight of the page and the bandwidth to it rather than by the path: two
+megabytes over ten megabits take 1.6 seconds whatever the round trip is. Three
+things follow, and each breaks something this program exists to do. The figure
+stops being comparable with its own past the day the page grows, so a year of
+history becomes unreadable — and exact percentiles over a year are the whole
+point of the rollup design. The smoke band, which everywhere else is the
+spread across the packets of one pass, would become the variance of
+bandwidth. And a burst of ten full downloads every ten seconds, per target and
+per probe, turns a probe into a load generator against somebody else's server.
+
+So the first byte, which keeps an HTTP target on the same axis as an ICMP one.
+What it cannot see is a server that answers quickly and then stalls; that is a
+second figure and it is not here.
+
+The rest follows from timing one exchange. A redirect is an answer and is not
+followed: following it would time a second request, possibly to another host,
+and call the sum one latency — and it would raise whether to follow https to
+http, which is not a question a latency measurement should answer. 4xx and 5xx
+are loss, with the status in the reason, the way a DNS SERVFAIL is. The
+certificate is verified, because a figure from a connection that accepted any
+certificate measures a different path from the one a visitor takes.
+Keep-alives are off, so each packet of a burst resolves, connects and shakes
+hands as the first one did: reusing the connection would make packets 2..N a
+different quantity from packet 1, and the spread between them would be the
+difference between two measurements rather than the variability of one. The
+scheme comes from `http_scheme` when the operator states one and otherwise
+from the port, using the same list the response-time breakdown uses to decide
+whether to expect a handshake.
+
+**SSH targets.** An SSH server announces itself as soon as the connection is
+up, without being asked (RFC 4253 §4.2), so this needs no SSH client and no
+cryptography: connect, read the greeting, stop. The figure is the connection
+plus the greeting, which is the exchange a client waits through before it can
+do anything.
+
+**Nothing is ever sent.** No key exchange is started and no authentication
+attempted, so the probe leaves nothing in the auth log and trips no rate
+limiter watching for failed logins. A probe that got itself banned from the
+server it measures, every pass, would be worse than no probe.
+
+What it sees that a TCP connect cannot: an sshd that accepts a connection and
+is too wedged to greet. The port is open either way, so a `tcp` target reads
+that as healthy. The deadline covers connection and greeting together, set
+from the start rather than from the moment the connection came up, so a slow
+connection cannot buy itself a fresh timeout. A server may send other lines
+first — a legal banner, most often, which the specification allows — and those
+are read through within a budget, so that a banner is not reported as a server
+that never greeted and an endless stream of them is not graphed as latency.
+
+**NTP targets.** A 48-byte client request to port 123, timed the way every
+other protocol here is timed, so an NTP target sits on the same axis as an
+ICMP one. Deliberately not NTP's own offset formula: the offset is a different
+quantity and would not be comparable with anything else on the page.
+
+It is a protocol rather than a UDP echo pointed at 123 because an NTP server
+does not echo — it answers a client packet with a server packet and refuses
+what it does not recognise. And the answer carries what a round trip cannot:
+the server's own view of itself. A clock replying in two milliseconds while
+reporting stratum 16, or whose leap indicator says its own clock is adrift, is
+not a clock, and that is recorded as a failure rather than graphed as a
+healthy two milliseconds. Stratum 0 is a refusal rather than a fault, and the
+four printable characters of the reference id say which: `RATE` for polling
+too often, `DENY` or `RSTR` for a client that is not welcome.
+
+A request and its reply are matched by the protocol's own mechanism, not by a
+nonce bolted onto it: a server copies the client's transmit timestamp into the
+origin field. A reply arriving late, during the wait for the next packet of
+the pass, is therefore dropped rather than timed against the wrong request.
+The probe needs no privilege, so unlike ICMP it works in either probe mode.
+
 **Interval and retention.** The interval is free between 10 s and a day: the
 list of four values was a restriction, not a measurement constraint, and the
 real limit is the burst fitting in the interval. Two things follow from a free
 interval and are easy to miss: the "current" status window must follow the
 interval rather than sit at 15 minutes, and the aggregation tiers stay as they
 are, since rollups are keyed by bucket and not by pass. Retention can also be
-set per target, tighter than the instance tiers, which is the only sensible
-place for that decision.
+set per target, tighter than the instance tiers. Explicit limits take
+precedence over category limits. An archived target keeps its own limit
+but leaves category retention. Instance-wide expiry still applies.
+
+Saving category parameters never activates deletion. As an admin, save
+a positive `keep_days`, then POST to
+`/api/v1/admin/categories/{id}/retention/preview`. Review the number of
+pending targets and additional rows at risk for every tier, including
+`roll_1d` and traceroutes. Daily history cannot be rebuilt after its sources
+expire. To approve, PUT `{"token":"<preview token>"}` to
+`/api/v1/admin/categories/{id}/retention`. Only the latest preview is valid,
+for ten minutes. The token covers the scope (category, pending targets,
+duration and the from/to of each tier), not the row counts, which move with
+the clock and are an estimate. A 409 means the scope changed and requires a
+new preview. Replaying an applied token cannot enrol more targets. Every
+apply is written to the audit log with the number of targets it enrolled,
+replays and empty applies included. The next purge enforces the limit.
+
+Changing the category duration revokes approval. Replaying the same
+parameters preserves it. New, moved, restored and newly inheriting targets
+wait for explicit approval so a category move cannot discard their history.
+Setting the category duration to zero stops category-level expiry.
 
 **Safeguard on targets.** Creating a target is refused if its burst does not
-fit in its interval: `packets × spacing_ms + timeout_ms` must stay below 75 %
-of `interval_s`. At 30 seconds this means 10 packets spaced by 200 ms, rather
-than SmokePing's 20 packets per second.
+fit in 75 % of `interval_s`, and the burst is the worst case of its protocol.
+ICMP and DNS send while earlier packets are still in flight, so theirs is
+`packets × spacing_ms + timeout_ms`; at 30 seconds this means 10 packets
+spaced by 200 ms, rather than SmokePing's 20 packets per second. TCP, UDP
+echo, NTP, HTTP and SSH wait for each answer, so a timeout can be spent per
+request and theirs is
+`(packets − 1) × max(spacing_ms, timeout_ms) + timeout_ms`: the same ten
+packets spaced by 200 ms, with a 3 s timeout, take 30 s rather than 5 s and do
+not fit a 30 s interval. The check runs on write, so a target saved before the
+distinction was enforced keeps running and is flagged by the advice panel
+instead.
 
 **Remote probes.** `POST /api/v1/ingest` accepts measurement batches from a
 probe on another machine, with `Authorization: Bearer <probe token>`. A
