@@ -814,10 +814,12 @@ func (s *Store) Tree(publicOnly bool) ([]*Category, error) {
 		if publicOnly && !t.Public {
 			continue
 		}
-		if publicOnly && t.HideHost {
-			copy := *t
-			copy.Host, copy.Port, copy.PinIP, copy.DNSName = "", 0, "", ""
-			t = &copy
+		if publicOnly {
+			// A health endpoint's path may carry a token in its query.
+			t.HTTPPath, t.HTTPScheme = "", ""
+			if t.HideHost {
+				t.Host, t.Port, t.PinIP, t.DNSName = "", 0, "", ""
+			}
 		}
 		if c, ok := byID[t.CategoryID]; ok {
 			c.Targets = append(c.Targets, t)

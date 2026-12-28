@@ -117,7 +117,7 @@ func httpOnce(client *http.Client, u *url.URL, timeout time.Duration) (float64, 
 	// question a latency measurement should be answering.
 	if resp.StatusCode >= 400 {
 		return 0, fmt.Sprintf("the server answered %s: reachable, and not serving this path",
-			resp.Status)
+			oneLine(resp.Status, 80))
 	}
 	return rtt, ""
 }

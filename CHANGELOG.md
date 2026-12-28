@@ -4,6 +4,12 @@ Versions are published as signed releases; servers with automatic updates instal
 
 ## Unreleased
 
+- **The public tree no longer publishes full addresses while *mask addresses* is on.**
+
+  `GET /api/v1/tree` answered anonymous callers with every literal IP address used as a target's host, and with the pinned address of a target whose host was shown, while the overview masked both. It now applies the same rule. No public page reads this endpoint, so nothing changes on screen. A script that reads full addresses from it needs an API key.
+
+  The request path of an HTTP target is left out as well, for every target: a health endpoint's query string can carry a token. The status line a measured server sends back is also cut to 80 characters before it is stored.
+
 - **The binaries are built with Go 1.26.12, which fixes five standard library advisories.**
 
   0.6.17 was built with 1.26.11. Four of the five are excessive CPU or allocation in `net/http`, `net/http/httputil` and `mime/multipart` (GO-2026-7051, GO-2026-7052, GO-2026-7037, GO-2026-7039), reachable from the web interface, the federation client, the updater and the alert webhooks. The fifth, GO-2026-7049, could send an HTTPS request unencrypted after a plain HTTP one through the same `https://` proxy; an instance that sets no such proxy is not exposed.

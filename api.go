@@ -316,6 +316,7 @@ func (a *API) publicTargetIDs() map[int64]bool {
 var treeCache struct {
 	sync.Mutex
 	gen  int64
+	mask bool
 	at   time.Time
 	data []byte
 }
@@ -336,17 +337,27 @@ func (a *API) tree(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, cats)
 		return
 	}
-	gen := a.store.gen.Load()
+	gen, mask := a.store.gen.Load(), a.store.Site().MaskAddresses
 	treeCache.Lock()
-	if treeCache.data == nil || treeCache.gen != gen || time.Since(treeCache.at) > time.Minute {
+	if treeCache.data == nil || treeCache.gen != gen || treeCache.mask != mask || time.Since(treeCache.at) > time.Minute {
 		cats, err := a.store.Tree(true)
 		if err != nil {
 			treeCache.Unlock()
 			writeErr(w, 500, err.Error())
 			return
 		}
+		// The same rule as the overview: a pinned address is never published
+		// whole, a literal host only when the operator turned masking off.
+		for _, c := range cats {
+			for _, t := range c.Targets {
+				t.PinIP = maskIP(t.PinIP)
+				if mask {
+					t.Host = maskHost(t.Host)
+				}
+			}
+		}
 		b, _ := json.Marshal(cats)
-		treeCache.data, treeCache.gen, treeCache.at = b, gen, time.Now()
+		treeCache.data, treeCache.gen, treeCache.mask, treeCache.at = b, gen, mask, time.Now()
 	}
 	b := treeCache.data
 	treeCache.Unlock()
