@@ -2,7 +2,11 @@
 
 Versions are published as signed releases; servers with automatic updates install the newest one directly, whatever versions came in between. The release workflow reads a section straight out of this file and publishes it as the release notes, so how an entry is written matters — see [DEPLOY.md § 6](DEPLOY.md#6-publishing-your-own-releases).
 
-## Unreleased
+## 0.6.19
+
+**A performance release: pages stop stalling, and the service reads and writes far less in the background.** Nothing changes in what is measured or shown, and the aggregates are the same.
+
+An instance on automatic updates installs this by itself, and nothing needs reconfiguring.
 
 - **Pages no longer stall while the overview is being computed, and the service does far less work in the background.**
 
